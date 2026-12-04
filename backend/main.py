@@ -1,5 +1,6 @@
 """Receive authenticated Blockbench PNG skins and send them to Telegram."""
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -16,12 +17,14 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-# httpx normally logs full request URLs, including the Telegram bot token.
+# Never log full Telegram request URLs: they contain BOT_TOKEN.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID", "").strip()
+# Optional: also send the owner's own skins to this friend's private chat.
+FRIEND_CHAT_ID = os.getenv("FRIEND_CHAT_ID", "").strip()
 CORS_ORIGINS = [
     origin.strip().rstrip("/")
     for origin in os.getenv(
@@ -63,8 +66,8 @@ def verify_init_data(raw: str) -> int:
         received_hash = fields.pop("hash")
         auth_date = int(fields["auth_date"])
         user_id = int(json.loads(fields["user"])["id"])
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-        raise HTTPException(401, "Invalid Telegram authentication")
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(401, "Invalid Telegram authentication") from None
 
     check_string = "\n".join(
         f"{key}={value}" for key, value in sorted(fields.items())
@@ -84,6 +87,17 @@ def verify_init_data(raw: str) -> int:
     if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
         raise HTTPException(403, "User is not allowed to upload")
     return user_id
+
+
+def get_recipients(sender_id: int) -> list[tuple[str, str]]:
+    """Owner + authenticated sender; optionally owner + friend in reverse."""
+    recipients = [(OWNER_CHAT_ID, "owner")]
+    sender = str(sender_id)
+    if sender != OWNER_CHAT_ID:
+        recipients.append((sender, "sender"))
+    elif FRIEND_CHAT_ID and FRIEND_CHAT_ID != OWNER_CHAT_ID:
+        recipients.append((FRIEND_CHAT_ID, "friend"))
+    return recipients
 
 
 @app.get("/health")
@@ -106,7 +120,7 @@ async def send_skin(request: Request):
     try:
         payload = json.loads(b"".join(chunks))
     except (UnicodeDecodeError, ValueError):
-        raise HTTPException(400, "Invalid JSON request")
+        raise HTTPException(400, "Invalid JSON request") from None
     if not isinstance(payload, dict):
         raise HTTPException(400, "Invalid JSON body")
 
@@ -121,7 +135,7 @@ async def send_skin(request: Request):
     try:
         png = base64.b64decode(image_data.split(",", 1)[1], validate=True)
     except (binascii.Error, ValueError):
-        raise HTTPException(400, "Invalid PNG encoding")
+        raise HTTPException(400, "Invalid PNG encoding") from None
 
     if (
         len(png) < 24
@@ -143,86 +157,121 @@ async def send_skin(request: Request):
     filename = (safe_stem or "skin") + ".png"
 
     processing_time = time.perf_counter() - request_started
+    recipients = get_recipients(sender_id)
     print(
         f"[PNG] Received: {filename} | Size: {len(png)} bytes | "
-        f"Processing: {processing_time:.3f}s",
+        f"Processing: {processing_time:.3f}s | Recipients: {len(recipients)}",
         flush=True,
     )
 
-    telegram_started = time.perf_counter()
-    try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+    # Keep sender information even if the later caption edit fails.
+    initial_caption = (
+        "🎨 Новый PNG-скин из Blockbench\n"
+        f"👤 Отправитель: Telegram ID {sender_id}\n"
+        f"📁 {filename} | {len(png)} байт\n"
+        f"🖌 Обработка: {processing_time:.3f} сек"
+    )
+    api_url = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+    async def deliver(client: httpx.AsyncClient, chat_id: str, role: str):
+        started = time.perf_counter()
+        try:
             response = await client.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-                data={
-                    "chat_id": OWNER_CHAT_ID,
-                    "caption": "🎨 Новый PNG-скин из Blockbench\n⏱ Измеряю время отправки...",
-                },
+                f"{api_url}/sendDocument",
+                data={"chat_id": chat_id, "caption": initial_caption},
                 files={"document": (filename, io.BytesIO(png), "image/png")},
             )
             answer = response.json()
-    except (httpx.HTTPError, ValueError) as error:
-        elapsed = time.perf_counter() - telegram_started
-        # Never print 'error' directly: a request exception can include BOT_TOKEN.
+        except (httpx.HTTPError, ValueError) as error:
+            # Never log the exception text or the request URL.
+            print(
+                f"[PNG] {role}: delivery ERROR {type(error).__name__} | "
+                f"Telegram time: {time.perf_counter() - started:.3f}s",
+                flush=True,
+            )
+            return {"role": role, "delivered": False}
+
+        telegram_time = time.perf_counter() - started
+        total_time = time.perf_counter() - request_started
+        ok = response.is_success and isinstance(answer, dict) and answer.get("ok") is True
         print(
-            f"[PNG] Telegram ERROR: {type(error).__name__} | "
-            f"Time: {elapsed:.3f}s",
+            f"[PNG] {role}: Telegram HTTP {response.status_code} | "
+            f"Telegram time: {telegram_time:.3f}s | "
+            f"Total to send: {total_time:.3f}s | {'OK' if ok else 'FAILED'}",
             flush=True,
         )
-        raise HTTPException(502, "Telegram delivery failed")
+        if not ok:
+            if response.status_code == 429 and isinstance(answer, dict):
+                parameters = answer.get("parameters")
+                retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
+                if isinstance(retry_after, int):
+                    print(f"[PNG] {role}: Telegram retry_after={retry_after}s", flush=True)
+            return {"role": role, "delivered": False}
 
-    telegram_time = time.perf_counter() - telegram_started
-    total_time = time.perf_counter() - request_started
-    print(
-        f"[PNG] Telegram HTTP: {response.status_code} | "
-        f"Telegram time: {telegram_time:.3f}s | "
-        f"Total server time: {total_time:.3f}s",
-        flush=True,
-    )
-
-    if not response.is_success or not (
-        isinstance(answer, dict) and answer.get("ok") is True
-    ):
-        raise HTTPException(502, "Bot could not send the file")
-
-    # Actual Telegram sendDocument duration is known only after the file is sent.
-    # We make one more request to edit the caption of that SAME document.
-    message_id = answer.get("result", {}).get("message_id")
-    if message_id is not None:
-        caption = (
-            f"🎨 Новый PNG-скин из Blockbench\n"
-            f"👤 Отправитель: Telegram ID {sender_id}\n"
-            f"📁 {filename} | {len(png)} байт\n"
-            f"🖌 Обработка: {processing_time:.3f} сек\n"
-            f"📤 Telegram API: {telegram_time:.3f} сек\n"
-            f"⏱ Всего на сервере: {total_time:.3f} сек"
-        )
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+        result = answer.get("result")
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        # Caption update is independent: a failed edit does not undo delivery.
+        caption_ok = False
+        if message_id is not None:
+            caption = (
+                f"{initial_caption}\n"
+                f"📤 Telegram API: {telegram_time:.3f} сек\n"
+                f"⏱ Всего до отправки: {total_time:.3f} сек"
+            )
+            try:
                 edit_response = await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
+                    f"{api_url}/editMessageCaption",
                     json={
-                        "chat_id": OWNER_CHAT_ID,
+                        "chat_id": chat_id,
                         "message_id": message_id,
                         "caption": caption,
                     },
+                    timeout=10.0,
                 )
-                edit_ok = edit_response.is_success and edit_response.json().get("ok") is True
-            print(
-                f"[PNG] Caption update: {'OK' if edit_ok else 'FAILED'}",
-                flush=True,
-            )
-        except (httpx.HTTPError, ValueError, AttributeError) as error:
-            # The PNG has already been delivered; don't fail or retry the upload.
-            print(
-                f"[PNG] Caption update ERROR: {type(error).__name__}",
-                flush=True,
-            )
+                edit_answer = edit_response.json()
+                caption_ok = (
+                    edit_response.is_success
+                    and isinstance(edit_answer, dict)
+                    and edit_answer.get("ok") is True
+                )
+                print(f"[PNG] {role}: caption {'OK' if caption_ok else 'FAILED'}", flush=True)
+            except (httpx.HTTPError, ValueError) as error:
+                print(f"[PNG] {role}: caption ERROR {type(error).__name__}", flush=True)
 
-    print(f"[PNG] SUCCESS | {filename} | {total_time:.3f}s", flush=True)
+        return {
+            "role": role,
+            "delivered": True,
+            "caption_updated": caption_ok,
+            "telegram_time": round(telegram_time, 3),
+            "total_time": round(total_time, 3),
+        }
+
+    # Send both PNGs concurrently, reusing one HTTP client for the request.
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        results = await asyncio.gather(
+            *(deliver(client, chat_id, role) for chat_id, role in recipients)
+        )
+
+    delivered_count = sum(item["delivered"] for item in results)
+    failed_count = len(results) - delivered_count
+    print(
+        f"[PNG] Delivery: {delivered_count}/{len(results)} | "
+        f"Total including captions: {time.perf_counter() - request_started:.3f}s",
+        flush=True,
+    )
+    if not delivered_count:
+        raise HTTPException(502, "Bot could not send the file. Open the bot chat and send /start.")
+
+    # A partial delivery is not retried automatically: that could send duplicates.
+    # No private recipient chat IDs are returned to the frontend.
+    first_success = next(item for item in results if item["delivered"])
     return {
         "ok": True,
         "filename": filename,
-        "telegram_time": round(telegram_time, 3),
-        "total_time": round(total_time, 3),
+        "telegram_time": first_success["telegram_time"],
+        "total_time": first_success["total_time"],
+        "delivered_count": delivered_count,
+        "failed_count": failed_count,
+        "partial": failed_count > 0,
+        "deliveries": results,
     }
