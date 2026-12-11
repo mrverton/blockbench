@@ -1,4 +1,4 @@
-"""Receive authenticated Blockbench PNG skins and send them to Telegram."""
+"""Receive authenticated Blockbench PNG skins and BBModel projects and send them to Telegram."""
 
 import asyncio
 import base64
@@ -40,8 +40,10 @@ ALLOWED_USER_IDS = {
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_PNG_BYTES = 2 * 1024 * 1024
+MAX_MODEL_BYTES = 3 * 1024 * 1024
+MAX_MODEL_TEXTURES = 9
 
-app = FastAPI(title="Blockbench PNG Telegram API")
+app = FastAPI(title="Blockbench Telegram API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -105,10 +107,7 @@ async def health():
     return {"ok": True}
 
 
-@app.post("/api/skins")
-async def send_skin(request: Request):
-    request_started = time.perf_counter()
-
+async def read_payload(request: Request) -> dict:
     chunks = []
     size = 0
     async for chunk in request.stream():
@@ -119,11 +118,18 @@ async def send_skin(request: Request):
 
     try:
         payload = json.loads(b"".join(chunks))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise HTTPException(400, "Invalid JSON request") from None
     if not isinstance(payload, dict):
         raise HTTPException(400, "Invalid JSON body")
 
+    return payload
+
+
+@app.post("/api/skins")
+async def send_skin(request: Request):
+    request_started = time.perf_counter()
+    payload = await read_payload(request)
     sender_id = verify_init_data(payload.get("initData"))
     image_data = payload.get("imageData")
     if (
@@ -156,36 +162,123 @@ async def send_skin(request: Request):
     )[:60]
     filename = (safe_stem or "skin") + ".png"
 
+    return await deliver_file(
+        sender_id, filename, png, "image/png", "PNG",
+        "🎨 Новый PNG-скин из Blockbench", request_started,
+    )
+
+
+@app.post("/api/models")
+async def send_model(request: Request):
+    request_started = time.perf_counter()
+    payload = await read_payload(request)
+    sender_id = verify_init_data(payload.get("initData"))
+    model = payload.get("modelData")
+    if not isinstance(model, dict) or not isinstance(model.get("meta"), dict):
+        raise HTTPException(400, "Expected a BBModel project")
+    if not isinstance(model["meta"].get("format_version"), str):
+        raise HTTPException(400, "Missing BBModel format version")
+    try:
+        data = json.dumps(model, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        raise HTTPException(400, "Invalid BBModel JSON") from None
+    if len(data) > MAX_MODEL_BYTES:
+        raise HTTPException(413, "BBModel exceeds 3 MiB")
+    raw_filename = str(payload.get("filename") or "model.bbmodel")
+    safe_stem = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_filename.rsplit(".", 1)[0])[:60]
+    filename = (safe_stem or "model") + ".bbmodel"
+    # Extract the already embedded PNGs, avoiding duplicate uploads from the Mini App.
+    textures = model.get("textures", [])
+    if not isinstance(textures, list):
+        raise HTTPException(400, "Invalid BBModel textures")
+    if len(textures) > MAX_MODEL_TEXTURES:
+        raise HTTPException(413, "At most 9 textures per model export")
+    attachments = []
+    used_names = set()
+    for index, texture in enumerate(textures, 1):
+        if not isinstance(texture, dict):
+            raise HTTPException(400, "Invalid BBModel texture")
+        source = texture.get("source")
+        if not isinstance(source, str) or not source.startswith("data:image/png;base64,"):
+            raise HTTPException(400, f"Texture {index} is not embedded as PNG")
+        try:
+            png = base64.b64decode(source.split(",", 1)[1], validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(400, f"Invalid texture {index}") from None
+        if (len(png) < 24 or len(png) > MAX_PNG_BYTES
+                or not png.startswith(b"\x89PNG\r\n\x1a\n")
+                or png[12:16] != b"IHDR"
+                or not 1 <= int.from_bytes(png[16:20], "big") <= 4096
+                or not 1 <= int.from_bytes(png[20:24], "big") <= 4096):
+            raise HTTPException(400, f"Invalid or oversized texture {index}")
+        name = str(texture.get("name") or f"texture_{index}")
+        stem = re.sub(r"[^a-zA-Z0-9_-]", "_", name.rsplit(".", 1)[0])[:60] or f"texture_{index}"
+        texture_filename = stem + ".png"
+        suffix = 2
+        while texture_filename.lower() in used_names:
+            texture_filename = f"{stem}_{suffix}.png"
+            suffix += 1
+        used_names.add(texture_filename.lower())
+        attachments.append((texture_filename, png, "image/png"))
+    return await deliver_file(
+        sender_id, filename, data, "application/octet-stream", "BBMODEL",
+        "📦 Новая BBModel из Blockbench", request_started, attachments=attachments,
+    )
+
+
+async def deliver_file(sender_id: int, filename: str, data: bytes,
+                       mime_type: str, kind: str, title: str, request_started: float,
+                       attachments=None):
+    attachments = attachments or []
+    documents = [(filename, data, mime_type), *attachments]
     processing_time = time.perf_counter() - request_started
     recipients = get_recipients(sender_id)
     print(
-        f"[PNG] Received: {filename} | Size: {len(png)} bytes | "
+        f"[{kind}] Received: {filename} | Size: {len(data)} bytes | "
         f"Processing: {processing_time:.3f}s | Recipients: {len(recipients)}",
         flush=True,
     )
 
     # Keep sender information even if the later caption edit fails.
     initial_caption = (
-        "🎨 Новый PNG-скин из Blockbench\n"
+        f"{title}\n"
         f"👤 Отправитель: Telegram ID {sender_id}\n"
-        f"📁 {filename} | {len(png)} байт\n"
+        f"📁 {filename} | {len(data)} байт\n"
         f"🖌 Обработка: {processing_time:.3f} сек"
     )
+    if kind == "BBMODEL":
+        initial_caption += f"\n🖼 PNG-текстур: {len(attachments)}"
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
     async def deliver(client: httpx.AsyncClient, chat_id: str, role: str):
         started = time.perf_counter()
         try:
-            response = await client.post(
-                f"{api_url}/sendDocument",
-                data={"chat_id": chat_id, "caption": initial_caption},
-                files={"document": (filename, io.BytesIO(png), "image/png")},
-            )
+            if len(documents) == 1:
+                response = await client.post(
+                    f"{api_url}/sendDocument",
+                    data={"chat_id": chat_id, "caption": initial_caption},
+                    files={"document": (filename, io.BytesIO(data), mime_type)},
+                )
+            else:
+                media = []
+                files = {}
+                for index, (name, content, mime) in enumerate(documents):
+                    field = f"file{index}"
+                    item = {"type": "document", "media": f"attach://{field}"}
+                    if index == 0:
+                        item["caption"] = initial_caption
+                    media.append(item)
+                    files[field] = (name, io.BytesIO(content), mime)
+                response = await client.post(
+                    f"{api_url}/sendMediaGroup",
+                    data={"chat_id": chat_id, "media": json.dumps(media, ensure_ascii=False)},
+                    files=files,
+                )
             answer = response.json()
         except (httpx.HTTPError, ValueError) as error:
             # Never log the exception text or the request URL.
             print(
-                f"[PNG] {role}: delivery ERROR {type(error).__name__} | "
+                f"[{kind}] {role}: delivery ERROR {type(error).__name__} | "
                 f"Telegram time: {time.perf_counter() - started:.3f}s",
                 flush=True,
             )
@@ -195,7 +288,7 @@ async def send_skin(request: Request):
         total_time = time.perf_counter() - request_started
         ok = response.is_success and isinstance(answer, dict) and answer.get("ok") is True
         print(
-            f"[PNG] {role}: Telegram HTTP {response.status_code} | "
+            f"[{kind}] {role}: Telegram HTTP {response.status_code} | "
             f"Telegram time: {telegram_time:.3f}s | "
             f"Total to send: {total_time:.3f}s | {'OK' if ok else 'FAILED'}",
             flush=True,
@@ -205,10 +298,12 @@ async def send_skin(request: Request):
                 parameters = answer.get("parameters")
                 retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
                 if isinstance(retry_after, int):
-                    print(f"[PNG] {role}: Telegram retry_after={retry_after}s", flush=True)
+                    print(f"[{kind}] {role}: Telegram retry_after={retry_after}s", flush=True)
             return {"role": role, "delivered": False}
 
         result = answer.get("result")
+        if isinstance(result, list):
+            result = result[0] if result else None
         message_id = result.get("message_id") if isinstance(result, dict) else None
         # Caption update is independent: a failed edit does not undo delivery.
         caption_ok = False
@@ -234,9 +329,9 @@ async def send_skin(request: Request):
                     and isinstance(edit_answer, dict)
                     and edit_answer.get("ok") is True
                 )
-                print(f"[PNG] {role}: caption {'OK' if caption_ok else 'FAILED'}", flush=True)
+                print(f"[{kind}] {role}: caption {'OK' if caption_ok else 'FAILED'}", flush=True)
             except (httpx.HTTPError, ValueError) as error:
-                print(f"[PNG] {role}: caption ERROR {type(error).__name__}", flush=True)
+                print(f"[{kind}] {role}: caption ERROR {type(error).__name__}", flush=True)
 
         return {
             "role": role,
@@ -246,7 +341,7 @@ async def send_skin(request: Request):
             "total_time": round(total_time, 3),
         }
 
-    # Send both PNGs concurrently, reusing one HTTP client for the request.
+    # Send both documents concurrently, reusing one HTTP client for the request.
     async with httpx.AsyncClient(timeout=20.0) as client:
         results = await asyncio.gather(
             *(deliver(client, chat_id, role) for chat_id, role in recipients)
@@ -255,7 +350,7 @@ async def send_skin(request: Request):
     delivered_count = sum(item["delivered"] for item in results)
     failed_count = len(results) - delivered_count
     print(
-        f"[PNG] Delivery: {delivered_count}/{len(results)} | "
+        f"[{kind}] Delivery: {delivered_count}/{len(results)} | "
         f"Total including captions: {time.perf_counter() - request_started:.3f}s",
         flush=True,
     )
@@ -268,6 +363,8 @@ async def send_skin(request: Request):
     return {
         "ok": True,
         "filename": filename,
+        "file_count": len(documents),
+        "texture_count": len(attachments),
         "telegram_time": first_success["telegram_time"],
         "total_time": first_success["total_time"],
         "delivered_count": delivered_count,
